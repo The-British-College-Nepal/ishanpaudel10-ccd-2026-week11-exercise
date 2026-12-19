@@ -1,0 +1,69 @@
+name: Week 11 Minikube evidence
+on:
+  push:
+    branches:
+      - week11-minikube-evidence
+permissions:
+  contents: read
+jobs:
+  deploy-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start Minikube
+        run: |
+          set -euo pipefail
+          curl -fsSL https://storage.googleapis.com/minikube/releases/v1.39.0/minikube-linux-amd64 -o /tmp/minikube
+          curl -fsSL https://storage.googleapis.com/minikube/releases/v1.39.0/minikube-linux-amd64.sha256 -o /tmp/minikube.sha256
+          (cd /tmp && printf '%s  minikube\n' "$(cat minikube.sha256)" | sha256sum -c -)
+          sudo install -m 0755 /tmp/minikube /usr/local/bin/minikube
+          minikube start -p ccd-week11 --driver=docker --container-runtime=docker --cpus=2 --memory=3000 --wait=all --wait-timeout=5m
+          kubectl get nodes
+      - name: Build image and deploy three replicas
+        run: |
+          set -euo pipefail
+          eval "$(minikube -p ccd-week11 docker-env)"
+          docker build -t ccd-k8s-app:v1 .
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/ccd-cloud-deployment --timeout=180s
+          kubectl wait --for=condition=Ready pod -l app=ccd-cloud-app --timeout=180s
+          kubectl get deployment ccd-cloud-deployment
+          kubectl get pods
+          kubectl get svc ccd-cloud-service
+          test "$(kubectl get deploy ccd-cloud-deployment -o jsonpath='{.status.readyReplicas}')" = 3
+      - name: Observe service and verify pod replacement
+        run: |
+          set -euo pipefail
+          url="$(minikube -p ccd-week11 service ccd-cloud-service --url)"
+          echo "Service URL: $url"
+          echo 'Responses before deletion:'
+          for i in 1 2 3 4 5 6; do curl -fsS --max-time 10 "$url/"; echo; done
+          echo 'Health response:'
+          curl -fsS --max-time 10 "$url/health"; echo
+          kubectl get pods -l app=ccd-cloud-app -o name | sort > /tmp/pods-before
+          old="$(head -n1 /tmp/pods-before)"
+          echo "Deleting $old"
+          kubectl delete "$old" --wait=true
+          kubectl rollout status deployment/ccd-cloud-deployment --timeout=180s
+          kubectl wait --for=condition=Ready pod -l app=ccd-cloud-app --timeout=180s
+          kubectl get pods
+          kubectl get deployment ccd-cloud-deployment
+          kubectl get pods -l app=ccd-cloud-app -o name | sort > /tmp/pods-after
+          echo 'New pod:'
+          comm -13 /tmp/pods-before /tmp/pods-after | tee /tmp/new-pod
+          test "$(wc -l < /tmp/new-pod)" = 1
+          test "$(wc -l < /tmp/pods-after)" = 3
+          test "$(kubectl get deploy ccd-cloud-deployment -o jsonpath='{.status.readyReplicas}')" = 3
+          echo 'Responses after deletion:'
+          for i in 1 2 3 4 5 6; do curl -fsS --max-time 10 "$url/"; echo; done
+      - name: Stop and delete test cluster
+        if: always()
+        run: |
+          minikube stop -p ccd-week11 || true
+          minikube delete -p ccd-week11
+          docker ps -a --filter name=ccd-week11
+          test -z "$(docker ps -aq --filter name=ccd-week11)"
